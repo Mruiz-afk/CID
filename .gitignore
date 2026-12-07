@@ -1,0 +1,7 @@
+build/
+/dist/
+*.user
+.vscode/
+/out/
+/packaging/flatpak/wireproxy/
+/tools/bench/.work/

@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<!-- Already dark: so "Force dark mode" leaves it alone (and does not invert site icons). -->
+<meta name="color-scheme" content="dark">
+<title>Nueva pestaña</title>
+<link rel="icon" href="cid:logo.png">
+<style>
+  :root {
+    --accent: #ef3b14;      /* the icon's orange-red */
+    --bg: #141417;          /* the bar's dark gray */
+    --surface: #232428;
+    --line: #3a3b40;
+    --text: #ececef;
+    --muted: #9a9ba3;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 34px;
+    padding-bottom: 12vh;  /* slightly above center, like Chrome and Brave */
+    background:
+      radial-gradient(ellipse 70% 55% at 50% -8%, rgba(239, 59, 20, 0.30), transparent 70%),
+      radial-gradient(ellipse 60% 40% at 50% 115%, rgba(239, 59, 20, 0.10), transparent 70%),
+      var(--bg);
+    color: var(--text);
+    font: 16px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+    user-select: none;
+  }
+  .logo {
+    width: 132px;
+    height: 132px;
+    filter: drop-shadow(0 6px 28px rgba(239, 59, 20, 0.45));
+    -webkit-user-drag: none;
+  }
+  form {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: min(640px, 86vw);
+    height: 52px;
+    padding: 0 20px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 26px;
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+    transition: border-color .15s, box-shadow .15s;
+  }
+  form:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(239, 59, 20, 0.22), 0 8px 30px rgba(0, 0, 0, 0.35);
+  }
+  form svg { flex: none; width: 20px; height: 20px; color: var(--muted); }
+  form:focus-within svg { color: var(--accent); }
+  input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    background: none;
+    border: none;
+    outline: none;
+    color: var(--text);
+    font: inherit;
+    font-size: 17px;
+  }
+  input::placeholder { color: var(--muted); }
+  .incognito {
+    display: none;
+    max-width: min(560px, 86vw);
+    margin-top: -10px;
+    color: var(--muted);
+    font-size: 14px;
+    line-height: 1.5;
+    text-align: center;
+  }
+  .incognito b { color: var(--text); }
+  body.private .incognito { display: block; }
+</style>
+</head>
+<body>
+  <img class="logo" src="cid:logo.png" alt="CID">
+  <form autocomplete="off">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+      <circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>
+    </svg>
+    <input name="q" type="search" placeholder="Buscar con {{ENGINE_NAME}} o escribir una dirección" autofocus>
+  </form>
+  <p class="incognito">
+    <b>Modo incógnito.</b> Al cerrar esta ventana, CID borra el historial, las cookies y los datos
+    de las webs que hayas visitado en ella. Las webs, tu proveedor de internet o tu empresa sí pueden
+    ver lo que haces: para ocultarlo, activa también la VPN.
+  </p>
+<script>
+  if (location.search.includes('incognito')) {
+    document.body.classList.add('private');
+    document.title = 'Incógnito';
+  }
+  // An address (marca.com, https://…) opens directly; anything else goes to the chosen search engine.
+  const SEARCH = '{{ENGINE_URL}}';
+  document.querySelector('form').addEventListener('submit', (e) => {
+    const text = e.target.q.value.trim();
+    if (!text) {
+      e.preventDefault();
+      return;
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
+      e.preventDefault();
+      location.href = text;
+    } else if (!/\s/.test(text) && /^[^.]+(\.[^.]+)+(\/.*)?$/.test(text) && /\.[a-z]{2,}(\/|:|$)/i.test(text)) {
+      e.preventDefault();
+      location.href = 'https://' + text;
+    } else {
+      e.preventDefault();
+      location.href = SEARCH.replace('%s', encodeURIComponent(text));
+    }
+  });
+</script>
+</body>
+</html>

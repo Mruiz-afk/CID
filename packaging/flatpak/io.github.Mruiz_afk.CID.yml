@@ -1,0 +1,62 @@
+# CID Flatpak. Built with packaging/flatpak/build-flatpak.sh.
+id: io.github.Mruiz_afk.CID
+runtime: org.kde.Platform
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+command: cid
+rename-desktop-file: cid.desktop
+rename-icon: cid
+finish-args:
+  - --share=ipc
+  - --share=network
+  # X11 even on a Wayland desktop (XWayland): only X11 lets Chromium's pages sit inside
+  # CID's window, so CID runs on it (src/main.cpp).
+  - --socket=x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=xdg-download
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.ScreenSaver
+  - --env=CID_APP_ID=io.github.Mruiz_afk.CID
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /share/man
+  - '*.a'
+  - '*.la'
+modules:
+  # Tor, for the VPN's Tor mode.
+  - name: libevent
+    config-opts: [--disable-static, --disable-samples, --disable-libevent-regress]
+    sources:
+      - type: archive
+        url: https://github.com/libevent/libevent/releases/download/release-2.1.12-stable/libevent-2.1.12-stable.tar.gz
+        sha256: 92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb
+  - name: tor
+    config-opts: [--disable-asciidoc, --disable-manpage, --disable-html-manual, --disable-unittests, --disable-systemd]
+    cleanup: [/bin/tor-*, /etc]
+    sources:
+      - type: archive
+        url: https://dist.torproject.org/tor-0.4.9.18.tar.gz
+        sha256: d40321e3b9fadd8783e2c9d1606586592f2c65184b1c6e81d1fbe3fd586cdc59
+
+  # wireproxy (WireGuard VPN): prebuilt binary that the script places in wireproxy/.
+  - name: wireproxy
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 wireproxy /app/bin/wireproxy
+    sources:
+      - type: file
+        path: wireproxy/wireproxy
+
+  - name: cid
+    buildsystem: cmake-ninja
+    config-opts: [-DCMAKE_BUILD_TYPE=Release]
+    build-options:
+      build-args: [--share=network] # CMake downloads CEF
+    post-install:
+      - install -Dm644 packaging/flatpak/io.github.Mruiz_afk.CID.metainfo.xml -t /app/share/metainfo
+    sources:
+      - type: dir
+        path: ../..
+        skip: [build, dist, out, .git, .flatpak-builder, packaging/flatpak/build, packaging/flatpak/repo]

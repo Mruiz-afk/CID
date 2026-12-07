@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=CID
+GenericName=Navegador web
+Comment=Navegador web ligero basado en Chromium
+Exec=cid %U
+Icon=cid
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=cid

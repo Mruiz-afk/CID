@@ -1,0 +1,85 @@
+# Windows installer, built with MSVC (CEF's binaries and Qt's are MSVC builds).
+# CMake downloads CEF. Uploads the installer (.exe) as an artifact.
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Qt 6.10 (MSVC 2022)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.10.*' # 6.11 changed its repository and aqtinstall does not support it yet
+          arch: win64_msvc2022_64
+          cache: true
+
+      - name: CEF (downloaded by CMake)
+        uses: actions/cache@v4
+        with:
+          path: build/_cef
+          key: cef-${{ hashFiles('CMakeLists.txt') }}
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          cmake --install build --prefix "${{ github.workspace }}/dist"  # Qt requires an absolute path
+
+      - name: Visual C++ libraries
+        shell: pwsh
+        run: Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*.dll" dist\bin\
+
+      - name: wireproxy (WireGuard VPN)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R whyvl/wireproxy -p 'wireproxy_windows_amd64.tar.gz' -O wireproxy.tar.gz
+          New-Item -ItemType Directory wp | Out-Null
+          tar -xzf wireproxy.tar.gz -C wp
+          Get-ChildItem wp -Recurse -Filter wireproxy.exe | Select-Object -First 1 | Copy-Item -Destination dist\bin\
+
+      - name: Tor (free VPN)
+        shell: pwsh
+        run: |
+          $base = 'https://dist.torproject.org/torbrowser/'
+          $html = (Invoke-WebRequest $base -UseBasicParsing).Content
+          $versions = [regex]::Matches($html, 'href="(\d+\.\d+(?:\.\d+)?)/"') | ForEach-Object { $_.Groups[1].Value } |
+                      Sort-Object { [version]$_ } -Descending
+          $ok = $false
+          foreach ($v in $versions) {
+            try {
+              Invoke-WebRequest "$base$v/tor-expert-bundle-windows-x86_64-$v.tar.gz" -OutFile tor.tar.gz -UseBasicParsing
+              $ok = $true; Write-Host "Tor Expert Bundle $v"; break
+            } catch {}
+          }
+          if (-not $ok) { throw 'Tor Expert Bundle not found' }
+          New-Item -ItemType Directory torx | Out-Null
+          tar -xzf tor.tar.gz -C torx
+          $exe = Get-ChildItem torx -Recurse -Filter tor.exe | Select-Object -First 1
+          Copy-Item "$($exe.DirectoryName)\*" dist\bin\ -Recurse
+          Get-ChildItem torx -Recurse -Include geoip, geoip6 | Copy-Item -Destination dist\bin\
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path CMakeLists.txt -Pattern 'project\(CID VERSION ([0-9.]+)').Matches[0].Groups[1].Value
+          $env:CID_VERSION = $version
+          # The installer needs Inno Setup 6.7+ (dark style, PNG logo): upgrade whatever the runner has.
+          choco upgrade innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\windows\cid.iss
+          Get-ChildItem out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CID-windows
+          path: out/*

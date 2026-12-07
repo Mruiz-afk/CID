@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.Mruiz_afk.CID</id>
+  <name>CID</name>
+  <summary>Lightweight Chromium-based web browser</summary>
+  <summary xml:lang="es">Navegador web ligero basado en Chromium</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <description>
+    <p>Lightweight browser with an ad blocker, VPN (WireGuard and Tor), page translator and
+    Chrome extension support.</p>
+    <p xml:lang="es">Navegador ligero con bloqueador de anuncios, VPN (WireGuard y Tor), traductor de páginas y
+    compatibilidad con extensiones de Chrome.</p>
+  </description>
+  <launchable type="desktop-id">io.github.Mruiz_afk.CID.desktop</launchable>
+  <provides><binary>cid</binary></provides>
+  <categories><category>Network</category><category>WebBrowser</category></categories>
+  <content_rating type="oars-1.1"/>
+  <releases><release version="0.1.0" date="2026-12-06"/></releases>
+</component>

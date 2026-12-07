@@ -1,0 +1,40 @@
+# CID Flatpak (for any Linux). Uses packaging/flatpak/build-flatpak.sh and uploads
+# the CID-<version>.flatpak package as an artifact.
+name: Flatpak
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: flatpak and flatpak-builder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          # Ubuntu 24.04 blocks unprivileged user namespaces, and flatpak-builder needs them.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            org.kde.Sdk//6.11 org.kde.Platform//6.11
+
+      - name: wireproxy (WireGuard VPN)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R whyvl/wireproxy -p 'wireproxy_linux_amd64.tar.gz' -O wireproxy.tar.gz
+          mkdir wp && tar -xzf wireproxy.tar.gz -C wp
+          echo "WIREPROXY=$(find "$PWD/wp" -type f -name wireproxy | head -n1)" >> "$GITHUB_ENV"
+
+      - name: Build the Flatpak
+        run: FLATPAK_BUILDER=flatpak-builder packaging/flatpak/build-flatpak.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CID-flatpak
+          path: dist/*.flatpak
