@@ -15,8 +15,16 @@ finish-args:
   - --socket=pulseaudio
   - --device=dri
   - --filesystem=xdg-download
+  # Read-only: where the desktop keeps the default browser, so the settings page
+  # can tell whether CID already is (src/defaultbrowser.cpp).
+  - --filesystem=xdg-config/mimeapps.list:ro
+  - --filesystem=xdg-config/kdeglobals:ro
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.freedesktop.ScreenSaver
+  # Media keys and the desktop's media controls (MPRIS): Chromium registers each
+  # instance as org.mpris.MediaPlayer2.chromium.instance<N>. Without this, the name
+  # can't be taken and play/pause/next never reach the page.
+  - --own-name=org.mpris.MediaPlayer2.chromium.*
   - --env=CID_APP_ID=io.github.Mruiz_afk.CID
 cleanup:
   - /include

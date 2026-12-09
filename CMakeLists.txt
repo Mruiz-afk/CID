@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(CID VERSION 0.1.0 DESCRIPTION "Minimal Chromium-based web browser" LANGUAGES C CXX)
+project(CID VERSION 0.1.1 DESCRIPTION "Minimal Chromium-based web browser" LANGUAGES C CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -63,6 +63,7 @@ endif()
 set(CID_SOURCES
     src/main.cpp
     src/engine.cpp src/engine.h src/cidscheme.h src/qtcef.h src/renderer.cpp src/renderer.h
+    src/scriptlets.cpp src/scriptlets.h
     src/webview.cpp src/webview.h
     src/webprofile.cpp src/webprofile.h
     src/schemejob.cpp src/schemejob.h
@@ -124,7 +125,7 @@ if(CID_SANDBOX)
     set(CID_APP cid_ui)
 
     # cid.dll carries CID's icon and version information (assets/cid.rc)...
-    add_library(cid_entry SHARED src/entry_win.cpp src/renderer.cpp assets/cid.rc)
+    add_library(cid_entry SHARED src/entry_win.cpp src/renderer.cpp src/scriptlets.cpp assets/cid.rc)
     set_target_properties(cid_entry PROPERTIES OUTPUT_NAME cid)
     target_include_directories(cid_entry PRIVATE "${CEF_ROOT}" "${CMAKE_BINARY_DIR}")
     target_compile_definitions(cid_entry PRIVATE ${CEF_COMPILER_DEFINES} NOMINMAX WIN32_LEAN_AND_MEAN)

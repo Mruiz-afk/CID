@@ -5,49 +5,17 @@
 // @match https://www.youtube-nocookie.com/*
 // ==/UserScript==
 
-// YouTube ad blocking (only injected when the ad blocker is on).
-// Video ads arrive inside the player response, from the same servers as the video,
-// so they cannot be blocked at the network level: they are stripped from the data
-// before the player reads it (like uBlock Origin's json-prune filter).
+// YouTube ad blocking (only injected when the ad blocker is on), the fallback: uBlock's
+// scriptlets take the ads out of the player's data, with uBlock's answers to YouTube's
+// counter-measures, kept up to date by its lists (see scriptlets.h). This hides what is
+// left of them on the page and, should a video ad start anyway (YouTube changed something
+// the lists haven't caught up with yet), keeps it out of sight and skips it.
 (() => {
     'use strict';
-    const AD_KEYS = ['adPlacements', 'adSlots', 'playerAds', 'adBreakHeartbeatParams'];
 
-    const hasAds = (o) => o && typeof o === 'object' &&
-        (AD_KEYS.some((k) => k in o) || (o.playerResponse && typeof o.playerResponse === 'object'));
-
-    const prune = (o) => {
-        if (!o || typeof o !== 'object')
-            return o;
-        for (const k of AD_KEYS)
-            delete o[k];
-        if (o.playerResponse && typeof o.playerResponse === 'object')
-            prune(o.playerResponse);
-        return o;
-    };
-
-    // 1. First video's data, embedded in the page.
-    let initial;
-    try {
-        Object.defineProperty(window, 'ytInitialPlayerResponse', {
-            configurable: true,
-            get: () => initial,
-            set: (v) => { initial = prune(v); },
-        });
-    } catch (e) { /* already defined */ }
-
-    // 2. Subsequent videos: JSON responses from the player API.
-    const parse = JSON.parse;
-    JSON.parse = function (...args) {
-        const r = parse.apply(this, args);
-        return hasAds(r) ? prune(r) : r;
-    };
-    const json = Response.prototype.json;
-    Response.prototype.json = function (...args) {
-        return json.apply(this, args).then((r) => (hasAds(r) ? prune(r) : r));
-    };
-
-    // 3. Ads on the home page, the sidebar and below the video.
+    // Ads on the home page, the sidebar and below the video; and, while a video ad is on
+    // (until it is skipped, below), the player: it stays black, nothing of the ad is seen.
+    // Transparent rather than hidden, so that its skip button can still be clicked.
     const css = `
         ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-banner-promo-renderer,
         ytd-promoted-sparkles-web-renderer, ytd-promoted-video-renderer, ytd-display-ad-renderer,
@@ -55,7 +23,11 @@
         ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer),
         #masthead-ad, #player-ads, .ytp-ad-overlay-container, .ytp-featured-product,
         ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"]
-        { display: none !important; }`;
+        { display: none !important; }
+        .html5-video-player:is(.ad-showing, .ad-interrupting) :is(video, .video-ads,
+            .ytp-ad-module, .ytp-ad-player-overlay-layout, .ytp-chrome-top, .ytp-chrome-bottom,
+            .ytp-gradient-top, .ytp-gradient-bottom, .ytp-ad-persistent-progress-bar-container)
+        { opacity: 0 !important; }`;
     const addStyle = () => {
         const style = document.createElement('style');
         style.textContent = css;
@@ -66,20 +38,45 @@
     else
         document.addEventListener('DOMContentLoaded', addStyle, { once: true });
 
-    // 4. Fallback: if an ad still starts, skip it.
+    // If a video ad starts anyway, it goes to its last moment and plays that out, muted at
+    // 16x, and its skip button is clicked as soon as there is one. The player ignores clicks
+    // that don't come from the user, so CID makes that one; and an ad may end on a card
+    // that waits for it. Speed and sound are put back once the ad is over.
+    let saved = null; // the video's speed and muting before the ad
+    let lastSkip = 0;
+    const ask = console.debug.bind(console); // the page may replace console's own
     setInterval(() => {
-        const player = document.querySelector('.html5-video-player.ad-showing');
-        if (!player)
+        const player = document.querySelector('.html5-video-player');
+        const video = player && player.querySelector('video');
+        if (!video)
             return;
-        const skip = player.querySelector('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button');
-        if (skip) {
-            skip.click();
+        if (!player.classList.contains('ad-showing')) {
+            if (saved) {
+                video.playbackRate = saved.rate;
+                video.muted = saved.muted;
+                saved = null;
+            }
             return;
         }
-        const video = player.querySelector('video');
-        if (video && Number.isFinite(video.duration) && video.duration > 0) {
-            video.muted = true;
-            video.currentTime = video.duration;
+        if (!saved)
+            saved = { rate: video.playbackRate > 2 ? 1 : video.playbackRate, muted: video.muted };
+        video.muted = true;
+        if (video.playbackRate !== 16)
+            video.playbackRate = 16;
+        // A long ad would still take a while (it can't play faster than it downloads): on to
+        // its last moment, which it then plays to the end by itself.
+        if (Number.isFinite(video.duration) && video.duration > 1 && video.currentTime < video.duration - 0.5)
+            video.currentTime = video.duration - 0.2;
+        if (video.paused && video.readyState >= 2)
+            video.play().catch(() => {});
+        // Its skip button, once shown (also on the card it may end on): CID clicks it, as
+        // the user would (see OnConsoleMessage in webview.cpp).
+        const skip = player.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
+        const box = skip && skip.getBoundingClientRect();
+        if (box && box.width > 0 && box.height > 0 && getComputedStyle(skip).visibility !== 'hidden'
+            && Date.now() - lastSkip > 1000) {
+            lastSkip = Date.now();
+            ask(`cid-youtube-skip ${box.left + box.width / 2} ${box.top + box.height / 2}`);
         }
-    }, 300);
+    }, 250);
 })();

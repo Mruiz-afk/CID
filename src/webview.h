@@ -75,6 +75,9 @@ public:
     BrowserWindow *browserWindow() const { return m_window; }
 
     void load(const QUrl &url);
+    // Its window is closing: the page's native window goes to the parking window (hidden),
+    // out of the closing window's, until the tab is destroyed.
+    void parkForClose();
     QUrl url() const { return m_url; }
     QString title() const { return m_title; }
     QIcon icon() const { return m_icon; }
@@ -150,6 +153,8 @@ signals:
     void viewSourceRequested();
     // The page took the keyboard focus (a click in it).
     void focused();
+    // Linux: a link dragged out of the page (JSON from renderer.cpp's kLinkDragJs).
+    void linkDragged(const QString &json);
 
 protected:
     void showEvent(QShowEvent *event) override;
@@ -175,6 +180,8 @@ private:
     void syncScripts();
     void applyDark();
     void setBackground(bool loading);
+    // A left click at that point of the page (CSS pixels), as the user's.
+    void clickPage(double x, double y);
     // DevTools protocol method; done gets the result.
     void devtools(const QString &method, const QJsonObject &params = {},
                   std::function<void(bool ok, const QJsonObject &result)> done = {});

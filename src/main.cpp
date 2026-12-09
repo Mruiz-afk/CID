@@ -28,6 +28,14 @@
 #include <string>
 #include <vector>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CID_NOINLINE __attribute__((noinline))
+#define CID_NO_STACK_PROTECTOR __attribute__((no_stack_protector))
+#else // MSVC: Chromium only changes the canary on Linux
+#define CID_NOINLINE __declspec(noinline)
+#define CID_NO_STACK_PROTECTOR
+#endif
+
 namespace {
 
 // Command-line arguments: URLs or files to open, and --private.
@@ -52,7 +60,8 @@ Arguments parseArguments(const QStringList &args)
     return parsed;
 }
 
-int cidMain(int argc, char *argv[])
+// Not inlined into main, which has no stack protector (see there).
+CID_NOINLINE int cidMain(int argc, char *argv[])
 {
     Engine::trace("cidMain");
 #ifdef __GLIBC__
@@ -139,18 +148,29 @@ int cidMain(int argc, char *argv[])
     const Arguments parsed = parseArguments(QApplication::arguments().mid(1));
 
     // The tabs left open last time (not in an incognito window), then those passed on the command line.
-    int current = 0;
-    const QList<QUrl> session = parsed.privateWindow ? QList<QUrl>() : BrowserWindow::savedSession(&current);
+    QList<BrowserWindow::SessionWindow> session;
+    if (!parsed.privateWindow)
+        session = BrowserWindow::savedSession();
 
     auto *window = new BrowserWindow(parsed.privateWindow);
-    window->runAfterFirstPaint([window = QPointer<BrowserWindow>(window), session, current, urls = parsed.urls] {
+    // The first window of the session (the one in front last time) in this one, the others
+    // in windows of their own.
+    if (!session.isEmpty() && !session.constFirst().geometry.isEmpty())
+        window->restoreGeometry(session.constFirst().geometry);
+    window->runAfterFirstPaint([window = QPointer<BrowserWindow>(window), session, urls = parsed.urls] {
         Engine::trace("first paint");
         if (!window)
             return;
         if (session.isEmpty() && urls.isEmpty())
             window->newTab();
-        for (qsizetype i = 0; i < session.size(); ++i)
-            window->newTab(i == current && urls.isEmpty(), session.at(i));
+        if (!session.isEmpty()) {
+            BrowserWindow::restoreWindows(session.mid(1));
+            window->restoreTabs(session.constFirst(), urls.isEmpty());
+            if (session.size() > 1) { // stays in front
+                window->raise();
+                window->activateWindow();
+            }
+        }
         for (qsizetype i = 0; i < urls.size(); ++i)
             window->newTab(i == 0, urls.at(i));
         DefaultBrowser::askOnFirstRun(window); // only the first time CID is opened
@@ -191,6 +211,11 @@ extern "C" __declspec(dllexport) int RunUi(HINSTANCE instance, void *sandboxInfo
     return cidMain(argc, argv.data());
 }
 #else
+// No stack protector here: Chromium gives each process forked from the zygote a new stack
+// canary (--change-stack-guard-on-fork), while this main is still on its stack. When the
+// subprocess returns, the check would fail ("stack smashing detected") and abort it,
+// leaving a core dump. Chromium marks its own entry functions the same way.
+CID_NO_STACK_PROTECTOR CID_NOINLINE
 int main(int argc, char *argv[])
 {
     // Every Chromium subprocess is this same program: it stops here, before Qt starts.

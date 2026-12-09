@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QIcon>
+#include <QJsonObject>
 #include <QMainWindow>
 #include <QPointer>
 #include <QSet>
@@ -58,9 +59,19 @@ public:
     static void restart();
     // After restart(): the arguments main() must relaunch CID with on exit.
     static const QStringList *restartArgs();
-    // Tabs of the normal windows when CID was last closed, reopened at the next start;
-    // *current is the index of the tab that was in front.
-    static QList<QUrl> savedSession(int *current);
+    // A normal window as CID was last closed, reopened at the next start: its tabs, the
+    // one in front and where it was.
+    struct SessionWindow {
+        QList<QUrl> tabs;
+        int current = 0;
+        QByteArray geometry; // saveGeometry()
+    };
+    // The window that was in front first.
+    static QList<SessionWindow> savedSession();
+    // Opens the tabs of `saved` here (the one in front made current if `focus`).
+    void restoreTabs(const SessionWindow &saved, bool focus);
+    // The other windows of the session, each in a window of its own.
+    static void restoreWindows(const QList<SessionWindow> &windows);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -83,8 +94,9 @@ private:
     void applyNativeFrame();
     QToolButton *toolButton(const QIcon &icon, const QString &tip);
     void runAfterFirstPaintNow(); // runs the pending runAfterFirstPaint() work, once
-    // Writes the tabs of the open normal windows, plus those of `last` (the window being closed).
+    // Writes the open normal windows and their tabs, plus `last` (the window being closed).
     static void saveSession(const BrowserWindow *last = nullptr);
+    QJsonObject sessionEntry() const; // this window in the saved session
     static BrowserWindow *targetWindow(bool normalOnly); // where to show something
     bool inSession() const { return !m_private && isVisible(); } // its tabs are saved
     // Saves the session shortly after a change (in case CID doesn't close normally).
@@ -134,6 +146,8 @@ private:
     // Link or text dragged onto the tab bar, as in Brave: between tabs it opens
     // a new one there; over a tab, it loads it in that tab.
     bool tabDropEvent(QEvent *event);
+    bool windowDropEvent(QEvent *event);
+    void pageLinkDrag(class WebView *view, const QString &json);
     void buildBookmarksBar();
     void fillBookmarksBar();
     void loadBookmarkIcons();

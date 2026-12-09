@@ -12,6 +12,7 @@
 #include "vpnpopup.h"
 #include "bookmarksbar.h"
 #include "bubble.h"
+#include "engine.h"
 #include "extensionpopup.h"
 #include "extensions.h"
 #include "translatepopup.h"
@@ -31,6 +32,9 @@
 #include <QSplitter>
 #include <QCursor>
 #include <QDrag>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMimeData>
 #include <QDropEvent>
 #include <QCloseEvent>
@@ -71,9 +75,10 @@ constexpr int kResizeBorder = 6; // px of window border usable for resizing
 
 // Session (see saveSession). The last normal window has closed: the saved session is final.
 bool g_sessionClosed = false;
-// Tabs of normal windows closed moments ago. When CID quits, every window closes in a row
-// (Windows asks each one; restart() closes them all): the last one saves them along with its own.
-QStringList g_closedTabs;
+// Normal windows closed moments ago (as saved in the session). When CID quits, every window
+// closes in a row (Windows asks each one; restart() closes them all): the last one saves
+// them along with itself.
+QJsonArray g_closedWindows;
 
 // First theme icon that exists; if none, the style's standard icon.
 QIcon themedIcon(std::initializer_list<const char *> names, QStyle::StandardPixmap fallback)
@@ -636,6 +641,11 @@ bool BrowserWindow::eventFilter(QObject *watched, QEvent *event)
     if (watched == m_titleBar && (type == QEvent::DragEnter || type == QEvent::DragMove
                                   || type == QEvent::DragLeave || type == QEvent::Drop))
         return tabDropEvent(event);
+    // Qt may pick the main window itself as the drop target even over the
+    // title bar (its childAt() misses the menu widget): pass those on too.
+    if (watched == this && (type == QEvent::DragEnter || type == QEvent::DragMove
+                            || type == QEvent::DragLeave || type == QEvent::Drop))
+        return windowDropEvent(event);
     if (type != QEvent::MouseMove && type != QEvent::MouseButtonPress && type != QEvent::Leave)
         return false;
     if (!watched->isWidgetType() || static_cast<QWidget *>(watched)->window() != this)
@@ -728,6 +738,67 @@ void BrowserWindow::showInsertMarker(int insertAt)
     m_dropMarker->setGeometry(x - 1, bar.top() + 6, 3, bar.height() - 10);
     m_dropMarker->show();
     m_dropMarker->raise();
+}
+
+void BrowserWindow::pageLinkDrag(WebView *view, const QString &json)
+{
+    // The point comes in the page's device pixels.
+    const QJsonObject drag = QJsonDocument::fromJson(json.toUtf8()).object();
+    const QString phase = drag.value(QStringLiteral("phase")).toString();
+    const QUrl url(drag.value(QStringLiteral("url")).toString());
+    const QPointF inPage(drag.value(QStringLiteral("x")).toDouble(), drag.value(QStringLiteral("y")).toDouble());
+    const QPoint at = m_titleBar->mapFromGlobal(view->mapToGlobal(inPage / view->devicePixelRatioF())).toPoint();
+    if (phase != QLatin1String("move")) // the moves would flood the trace
+        Engine::trace(QStringLiteral("link drag ") + phase + QLatin1Char(' ') + url.toString()
+                      + QStringLiteral(" at %1,%2 (tab bar %3)").arg(at.x()).arg(at.y()).arg(m_titleBar->rect().contains(at)));
+    if (phase == QLatin1String("press") || phase == QLatin1String("start"))
+        return;
+    if (phase == QLatin1String("cancel") || !url.isValid() || !m_titleBar->rect().contains(at)) {
+        m_dropMarker->hide();
+        return;
+    }
+    QMimeData mime;
+    mime.setUrls({url});
+    if (phase == QLatin1String("end")) {
+        QDropEvent drop(QPointF(at), Qt::CopyAction, &mime, Qt::NoButton, Qt::NoModifier);
+        tabDropEvent(&drop);
+    } else {
+        QDragMoveEvent move(at, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        tabDropEvent(&move);
+    }
+}
+
+bool BrowserWindow::windowDropEvent(QEvent *event)
+{
+    if (event->type() == QEvent::DragLeave)
+        return tabDropEvent(event);
+    auto *drop = static_cast<QDropEvent *>(event);
+    const QPointF at = m_titleBar->mapFrom(this, drop->position());
+    if (!m_titleBar->rect().contains(at.toPoint())) {
+        m_dropMarker->hide();
+        drop->ignore();
+        return true;
+    }
+    const auto actions = drop->possibleActions();
+    const QMimeData *mime = drop->mimeData();
+    bool handled;
+    if (event->type() == QEvent::Drop) {
+        QDropEvent translated(at, actions, mime, drop->buttons(), drop->modifiers());
+        handled = tabDropEvent(&translated);
+        drop->setDropAction(translated.dropAction());
+        drop->setAccepted(translated.isAccepted());
+    } else if (event->type() == QEvent::DragEnter) {
+        QDragEnterEvent translated(at.toPoint(), actions, mime, drop->buttons(), drop->modifiers());
+        handled = tabDropEvent(&translated);
+        drop->setDropAction(translated.dropAction());
+        drop->setAccepted(translated.isAccepted());
+    } else {
+        QDragMoveEvent translated(at.toPoint(), actions, mime, drop->buttons(), drop->modifiers());
+        handled = tabDropEvent(&translated);
+        drop->setDropAction(translated.dropAction());
+        drop->setAccepted(translated.isAccepted());
+    }
+    return handled;
 }
 
 bool BrowserWindow::tabDropEvent(QEvent *event)
@@ -875,6 +946,7 @@ void BrowserWindow::attachView(WebView *view, int index, bool focus)
     connect(view, &WebView::urlChanged, this, updateIfCurrent);
     connect(view, &WebView::urlChanged, this, &BrowserWindow::scheduleSessionSave);
     connect(view, &WebView::loadStateChanged, this, [this, view] { onLoadState(view); });
+    connect(view, &WebView::linkDragged, this, [this, view](const QString &json) { pageLinkDrag(view, json); });
     connect(view->translator(), &PageTranslator::changed, this, [this, view] {
         if (view == currentView())
             updateTranslate();
@@ -1549,8 +1621,6 @@ void BrowserWindow::showMainMenu(QWidget *anchor)
     menu->addItem(themedIcon({"configure", "preferences-system", "settings"}, QStyle::SP_CustomBase),
                   tr("Configuración"), [this] { openInternal(StartPage::settingsUrl()); });
     menu->addSeparator();
-    menu->addItem(themedIcon({"tools-report-bug", "applications-development", "code-context"}, QStyle::SP_CustomBase),
-                  tr("Herramientas para desarrolladores"), [this] { toggleDevTools(); }, tr("F12"));
     menu->addItem(themedIcon({"text-html", "document-code", "text-x-generic"}, QStyle::SP_CustomBase),
                   tr("Ver código fuente"), [this] { viewSource(currentView()); }, tr("Ctrl+U"));
     menu->addSeparator();
@@ -1707,7 +1777,8 @@ std::optional<QStringList> g_restartArgs;
 
 // ---- Session: the tabs of the normal windows, reopened at the next start ----
 
-const QString kSessionTabs = QStringLiteral("session/tabs");
+const QString kSessionWindows = QStringLiteral("session/windows"); // JSON, see sessionEntry()
+const QString kSessionTabs = QStringLiteral("session/tabs");       // before 0.1.1: one window
 const QString kSessionCurrent = QStringLiteral("session/current");
 
 bool worthRestoring(const QUrl &url)
@@ -1716,29 +1787,48 @@ bool worthRestoring(const QUrl &url)
 }
 }
 
+QJsonObject BrowserWindow::sessionEntry() const
+{
+    QJsonArray tabs;
+    int current = 0;
+    for (int i = 0; i < tabCount(); ++i) {
+        const QUrl url = viewAt(i)->targetUrl();
+        if (!worthRestoring(url))
+            continue;
+        if (i == m_tabBar->currentIndex())
+            current = int(tabs.size());
+        tabs.append(url.toString());
+    }
+    return {{QStringLiteral("tabs"), tabs},
+            {QStringLiteral("current"), current},
+            {QStringLiteral("geometry"), QString::fromLatin1(saveGeometry().toBase64())}};
+}
+
 void BrowserWindow::saveSession(const BrowserWindow *last)
 {
-    QStringList urls = g_closedTabs;
-    int current = -1;
-    auto add = [&](const BrowserWindow *window) {
-        for (int i = 0; i < window->tabCount(); ++i) {
-            const QUrl url = window->viewAt(i)->targetUrl();
-            if (!worthRestoring(url))
-                continue;
-            if (i == window->m_tabBar->currentIndex()
-                && (current < 0 || window == last || window == QApplication::activeWindow()))
-                current = urls.size();
-            urls << url.toString();
-        }
-    };
-    for (BrowserWindow *window : all())
+    // The window in front goes first: it is the one CID opens with.
+    QList<const BrowserWindow *> windows;
+    for (const BrowserWindow *window : all())
         if (window != last && window->inSession())
-            add(window);
+            windows << window;
+    const auto front = std::find_if(windows.begin(), windows.end(),
+                                    [](const BrowserWindow *w) { return w == QApplication::activeWindow(); });
     if (last)
-        add(last);
+        windows.prepend(last);
+    else if (front != windows.end())
+        std::rotate(windows.begin(), front, front + 1);
+    QJsonArray entries;
+    for (const BrowserWindow *window : windows) {
+        const QJsonObject entry = window->sessionEntry();
+        if (!entry.value(QStringLiteral("tabs")).toArray().isEmpty())
+            entries.append(entry);
+    }
+    for (const QJsonValue &closed : g_closedWindows)
+        entries.append(closed);
     QSettings settings = appSettings();
-    settings.setValue(kSessionTabs, urls);
-    settings.setValue(kSessionCurrent, qMax(current, 0));
+    settings.setValue(kSessionWindows, QString::fromUtf8(QJsonDocument(entries).toJson(QJsonDocument::Compact)));
+    settings.remove(kSessionTabs);
+    settings.remove(kSessionCurrent);
 }
 
 void BrowserWindow::scheduleSessionSave()
@@ -1752,7 +1842,7 @@ void BrowserWindow::scheduleSessionSave()
         QObject::connect(t, &QTimer::timeout, qApp, [] {
             if (g_sessionClosed)
                 return;
-            g_closedTabs.clear(); // those windows were closed on their own, not on quitting
+            g_closedWindows = {}; // those windows were closed on their own, not on quitting
             saveSession();
         });
         return t;
@@ -1760,26 +1850,69 @@ void BrowserWindow::scheduleSessionSave()
     timer->start();
 }
 
-QList<QUrl> BrowserWindow::savedSession(int *current)
+QList<BrowserWindow::SessionWindow> BrowserWindow::savedSession()
 {
     const QSettings settings = appSettings();
-    QList<QUrl> urls;
-    for (const QString &url : settings.value(kSessionTabs).toStringList())
-        urls << QUrl(url);
-    *current = qBound(0, settings.value(kSessionCurrent).toInt(), qMax<int>(urls.size() - 1, 0));
-    return urls;
+    QList<SessionWindow> windows;
+    if (!settings.contains(kSessionWindows)) { // saved by an earlier CID
+        SessionWindow window;
+        for (const QString &url : settings.value(kSessionTabs).toStringList())
+            window.tabs << QUrl(url);
+        window.current = settings.value(kSessionCurrent).toInt();
+        windows << window;
+    } else {
+        const QJsonArray entries = QJsonDocument::fromJson(settings.value(kSessionWindows).toString().toUtf8()).array();
+        for (const QJsonValue &value : entries) {
+            const QJsonObject entry = value.toObject();
+            SessionWindow window;
+            for (const QJsonValue &url : entry.value(QStringLiteral("tabs")).toArray())
+                window.tabs << QUrl(url.toString());
+            window.current = entry.value(QStringLiteral("current")).toInt();
+            window.geometry = QByteArray::fromBase64(entry.value(QStringLiteral("geometry")).toString().toLatin1());
+            windows << window;
+        }
+    }
+    windows.removeIf([](const SessionWindow &w) { return w.tabs.isEmpty(); });
+    for (SessionWindow &window : windows)
+        window.current = qBound(0, window.current, int(window.tabs.size()) - 1);
+    return windows;
+}
+
+void BrowserWindow::restoreTabs(const SessionWindow &saved, bool focus)
+{
+    for (qsizetype i = 0; i < saved.tabs.size(); ++i)
+        newTab(focus && i == saved.current, saved.tabs.at(i));
+}
+
+void BrowserWindow::restoreWindows(const QList<SessionWindow> &windows)
+{
+    for (const SessionWindow &saved : windows) {
+        auto *window = new BrowserWindow(false);
+        if (!saved.geometry.isEmpty())
+            window->restoreGeometry(saved.geometry);
+        window->restoreTabs(saved, true);
+        window->show();
+    }
 }
 
 void BrowserWindow::closeEvent(QCloseEvent *event)
 {
     QMainWindow::closeEvent(event);
-    if (!event->isAccepted() || m_private || g_sessionClosed)
+    if (!event->isAccepted())
+        return;
+    // Closing the window destroys its native window right after this, and Chromium's
+    // windows inside it along, while the GPU process still draws into them (a playing
+    // video): it lost its context, restarted, and the new one crashed on the missing
+    // windows. They wait in the parking window until their browsers close.
+    for (WebView *view : findChildren<WebView *>())
+        view->parkForClose();
+    if (m_private || g_sessionClosed)
         return;
     const QList<BrowserWindow *> windows = all();
     if (std::any_of(windows.begin(), windows.end(), [this](BrowserWindow *w) { return w != this && w->inSession(); })) {
-        for (int i = 0; i < tabCount(); ++i)
-            if (worthRestoring(viewAt(i)->targetUrl()))
-                g_closedTabs << viewAt(i)->targetUrl().toString();
+        const QJsonObject entry = sessionEntry();
+        if (!entry.value(QStringLiteral("tabs")).toArray().isEmpty())
+            g_closedWindows.append(entry);
         scheduleSessionSave();
     } else {
         saveSession(this);

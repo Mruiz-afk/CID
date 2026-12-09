@@ -50,6 +50,17 @@ enum MenuCommand {
     CopyImageCommand,
 };
 
+// uBlock's scriptlets, for a new browser's renderers (see kScriptlets in renderer.h).
+CefRefPtr<CefDictionaryValue> scriptletsInfo()
+{
+    const auto [version, pack] = AdBlock::instance()->scriptlets();
+    CefRefPtr<CefDictionaryValue> info = CefDictionaryValue::Create();
+    info->SetInt(kScriptletsVersion, version);
+    if (pack && !pack->empty())
+        info->SetBinary(kScriptlets, CefBinaryValue::Create(pack->data(), pack->size()));
+    return info;
+}
+
 // A Chromium window inside host, at its size.
 CefWindowInfo childWindow(QWidget *host, QSize size)
 {
@@ -231,7 +242,7 @@ public:
     bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int, const CefString &targetUrl,
                        const CefString &, cef_window_open_disposition_t disposition, bool, const CefPopupFeatures &,
                        CefWindowInfo &windowInfo, CefRefPtr<CefClient> &client, CefBrowserSettings &settings,
-                       CefRefPtr<CefDictionaryValue> &, bool *) override
+                       CefRefPtr<CefDictionaryValue> &extraInfo, bool *) override
     {
         // Popups and "open in new window" open as tabs: a single window is lighter. The
         // popup keeps its link to the page that opened it (sign-in windows need it).
@@ -243,6 +254,7 @@ public:
         windowInfo = childWindow(tab->m_host, m_view->size()); // the size of the tab it comes from
         settings.background_color = kPageBackground;
         client = tab->m_client;
+        extraInfo = scriptletsInfo();
         tab->m_creating = true;
         tab->m_url = urlFromCef(targetUrl);
         return false;
@@ -285,6 +297,15 @@ public:
         if (hwnd)
             DestroyWindow(hwnd);
 #else
+        // Closing is asynchronous, and the tab's native window (its parent) is usually
+        // destroyed right after this, taking Chromium's window with it while the GPU
+        // process still draws into it: it lost its context and restarted, and the new one
+        // crashed on the missing window. Hidden in the parking window, it waits there
+        // until Chromium destroys it.
+        if (const unsigned long window = windowOf(browser)) {
+            X11Window::setVisible(window, false);
+            X11Window::reparent(window, parkingWindow());
+        }
         browser->GetHost()->CloseBrowser(true);
 #endif
     }
@@ -301,6 +322,27 @@ public:
     {
         if (m_view)
             m_view->onTitle(fromCef(title));
+    }
+
+    // youtube.js asks for a click on the ad's skip button: the player takes only clicks
+    // from the user, and this one comes through the DevTools protocol as if it were.
+    // Only on YouTube, and the message stays out of the console.
+    bool OnConsoleMessage(CefRefPtr<CefBrowser>, cef_log_severity_t, const CefString &message,
+                          const CefString &, int) override
+    {
+        static const QString prefix = QStringLiteral("cid-youtube-skip ");
+        const QString text = fromCef(message);
+        if (!m_view || !text.startsWith(prefix))
+            return false;
+        const QString host = m_view->url().host();
+        if (host != QLatin1String("youtube.com") && !host.endsWith(QLatin1String(".youtube.com")))
+            return false;
+        const QStringList at = text.mid(prefix.size()).split(QLatin1Char(' '));
+        bool okX = false, okY = false;
+        const double x = at.value(0).toDouble(&okX), y = at.value(1).toDouble(&okY);
+        if (okX && okY && x >= 0 && y >= 0)
+            m_view->clickPage(x, y);
+        return true;
     }
 
     void OnFaviconURLChange(CefRefPtr<CefBrowser>, const std::vector<CefString> &urls) override
@@ -487,18 +529,16 @@ public:
     bool OnRequestMediaAccessPermission(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString &origin,
                                         uint32_t requested, CefRefPtr<CefMediaAccessCallback> callback) override
     {
-        if (!m_view)
+        // Camera and microphone: left to Chrome's permission system, which asks through
+        // OnShowPermissionPrompt and remembers the answer for the site. Answered here, the
+        // stream was given but nothing was stored: navigator.permissions still said
+        // "prompt", and sites such as WhatsApp Web asked again and again.
+        if (!m_view
+            || !(requested & (CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE | CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE)))
             return false;
         PermissionRequest request;
         request.origin = urlFromCef(origin);
-        const bool audio = requested & CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE;
-        const bool video = requested & CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE;
-        if (requested & (CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE | CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE))
-            request.type = PermissionRequest::Screen;
-        else
-            request.type = audio && video ? PermissionRequest::CameraAndMicrophone
-                           : video        ? PermissionRequest::Camera
-                                          : PermissionRequest::Microphone;
+        request.type = PermissionRequest::Screen;
         request.answer = [callback, requested](bool granted) {
             granted ? callback->Continue(requested) : callback->Cancel();
         };
@@ -511,7 +551,16 @@ public:
     {
         PermissionRequest request;
         request.origin = urlFromCef(origin);
-        if (permissions == CEF_PERMISSION_TYPE_GEOLOCATION)
+        // A combination of types: camera and microphone come together.
+        const bool mic = permissions & CEF_PERMISSION_TYPE_MIC_STREAM;
+        const bool camera = permissions & CEF_PERMISSION_TYPE_CAMERA_STREAM;
+        const uint32_t media = CEF_PERMISSION_TYPE_MIC_STREAM | CEF_PERMISSION_TYPE_CAMERA_STREAM
+                               | CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM;
+        if ((mic || camera) && !(permissions & ~media))
+            request.type = mic && camera ? PermissionRequest::CameraAndMicrophone
+                           : camera      ? PermissionRequest::Camera
+                                         : PermissionRequest::Microphone;
+        else if (permissions == CEF_PERMISSION_TYPE_GEOLOCATION)
             request.type = PermissionRequest::Geolocation;
         else if (permissions == CEF_PERMISSION_TYPE_CLIPBOARD)
             request.type = PermissionRequest::Clipboard;
@@ -555,6 +604,11 @@ public:
     bool OnProcessMessageReceived(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefProcessId,
                                   CefRefPtr<CefProcessMessage> message) override
     {
+        if (message->GetName() == kLinkDrag) {
+            if (m_view)
+                emit m_view->linkDragged(fromCef(message->GetArgumentList()->GetString(0)));
+            return true;
+        }
         if (message->GetName() != kHideQuestion)
             return false;
         const QJsonObject q = QJsonDocument::fromJson(fromCef(message->GetArgumentList()->GetString(0)).toUtf8()).object();
@@ -638,6 +692,20 @@ WebView::WebView(WebProfile *profile, BrowserWindow *window)
         if (m_ready)
             applyDark();
     });
+    // New lists, or the blocker turned on or off: the page's renderer gets them now (the
+    // page's next documents run them).
+    connect(AdBlock::instance(), &AdBlock::scriptletsChanged, this, [this] {
+        if (!m_browser)
+            return;
+        const auto [version, pack] = AdBlock::instance()->scriptlets();
+        CefRefPtr<CefProcessMessage> message = CefProcessMessage::Create(kScriptlets);
+        message->GetArgumentList()->SetInt(0, version);
+        if (pack && !pack->empty())
+            message->GetArgumentList()->SetBinary(1, CefBinaryValue::Create(pack->data(), pack->size()));
+        else
+            message->GetArgumentList()->SetNull(1);
+        m_browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, message);
+    });
 }
 
 WebView::~WebView()
@@ -653,6 +721,16 @@ void WebView::createBrowser()
 {
     if (m_browser || m_creating || !Engine::isRunning())
         return;
+    // uBlock's scriptlets go with the browser (scriptletsInfo): at start-up it waits for
+    // the lists, as requests do. Else its renderers would have none for its first pages.
+    const bool listsLoaded = AdBlock::instance()->whenRulesLoaded([view = QPointer<WebView>(this)] {
+        QMetaObject::invokeMethod(qApp, [view] {
+            if (view)
+                view->createBrowser();
+        }, Qt::QueuedConnection);
+    });
+    if (!listsLoaded)
+        return;
     CefBrowserSettings settings;
     settings.background_color = kPageBackground;
     Engine::trace("CreateBrowser");
@@ -663,7 +741,7 @@ void WebView::createBrowser()
     CefWindowInfo info = childWindow(m_host, size());
     if (m_alloy)
         info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
-    CefBrowserHost::CreateBrowser(info, m_client, CefString("about:blank"), settings, nullptr,
+    CefBrowserHost::CreateBrowser(info, m_client, CefString("about:blank"), settings, scriptletsInfo(),
                                   m_profile->context());
 }
 
@@ -735,8 +813,10 @@ void WebView::setUp()
         if (std::exchange(m_warming, false))
             m_pruneHistory = true; // the blank page must not stay in the history
         Engine::trace("ready, LoadURL");
+        // m_pending stays until the page's address arrives (onAddress): the tab still
+        // has an address to save in the session if CID closes before.
         if (m_pending.isValid() && !m_pending.isEmpty())
-            m_browser->GetMainFrame()->LoadURL(toCef(std::exchange(m_pending, QUrl())));
+            m_browser->GetMainFrame()->LoadURL(toCef(m_pending));
         for (const auto &fn : std::exchange(m_whenReady, {}))
             fn();
     };
@@ -802,6 +882,14 @@ void WebView::setBackground(bool loading)
                                                     {QStringLiteral("g"), c.green()},
                                                     {QStringLiteral("b"), c.blue()},
                                                     {QStringLiteral("a"), 1}}}});
+}
+
+void WebView::clickPage(double x, double y)
+{
+    for (const char *type : {"mouseMoved", "mousePressed", "mouseReleased"})
+        devtools(QStringLiteral("Input.dispatchMouseEvent"),
+                 {{QStringLiteral("type"), QLatin1String(type)}, {QStringLiteral("x"), x}, {QStringLiteral("y"), y},
+                  {QStringLiteral("button"), QStringLiteral("left")}, {QStringLiteral("clickCount"), 1}});
 }
 
 void WebView::devtools(const QString &method, const QJsonObject &params,
@@ -1093,6 +1181,7 @@ void WebView::onAddress(const QUrl &url)
 {
     if (m_warming || (m_pruneHistory && url == QUrl(QStringLiteral("about:blank"))))
         return;
+    m_pending = QUrl(); // loaded (see m_setUpDone)
     if (std::exchange(m_pruneHistory, false)) {
         // The real page is in: the blank one before it goes.
         devtools(QStringLiteral("Page.resetNavigationHistory"), {}, [this](bool, const QJsonObject &) {
@@ -1287,6 +1376,15 @@ bool WebView::event(QEvent *event)
     if (event->type() == QEvent::ParentChange)
         unparkBrowser();
     return result;
+}
+
+void WebView::parkForClose()
+{
+#ifdef Q_OS_LINUX
+    if (const unsigned long window = windowOf(m_browser))
+        X11Window::setVisible(window, false);
+#endif
+    parkBrowser();
 }
 
 void WebView::parkBrowser()

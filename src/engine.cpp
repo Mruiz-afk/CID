@@ -26,6 +26,10 @@
 #include <windows.h>
 #endif
 #ifdef Q_OS_LINUX
+#include <QFile>
+#include <QHash>
+#include <csignal>
+#include <unistd.h>
 #include <glib.h>
 #endif
 
@@ -353,6 +357,44 @@ void browserClosed()
     --g_browsers;
 }
 
+#ifdef Q_OS_LINUX
+// Ends Chromium's GPU process (a child of this one). Once the pages are closed it has
+// nothing left to draw, but while CEF shuts down the windows it drew into go away under
+// it, and it crashed on them (a core dump at every exit). Killed, it leaves none.
+static void killGpuProcess()
+{
+    // Parent of each process; the GPU one is not a direct child (a launcher sits between).
+    QHash<pid_t, pid_t> parents;
+    QList<pid_t> gpu;
+    for (const QString &entry : QDir(QStringLiteral("/proc")).entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        bool number = false;
+        const pid_t pid = entry.toInt(&number);
+        if (!number)
+            continue;
+        QFile stat(QStringLiteral("/proc/%1/stat").arg(entry));
+        if (!stat.open(QIODevice::ReadOnly))
+            continue;
+        // "pid (name) state ppid ...": the name may hold spaces, the fields after it don't.
+        const QByteArray line = stat.readAll();
+        const QList<QByteArray> fields = line.mid(line.lastIndexOf(')') + 2).split(' ');
+        if (fields.size() < 2)
+            continue;
+        parents.insert(pid, pid_t(fields.at(1).toInt()));
+        QFile cmdline(QStringLiteral("/proc/%1/cmdline").arg(entry));
+        if (cmdline.open(QIODevice::ReadOnly) && cmdline.readAll().contains("--type=gpu-process"))
+            gpu << pid;
+    }
+    const pid_t self = getpid();
+    for (const pid_t pid : gpu) {
+        pid_t p = pid;
+        for (int depth = 0; depth < 4 && p > 1 && p != self; ++depth)
+            p = parents.value(p);
+        if (p == self && kill(pid, SIGKILL) == 0)
+            trace(QStringLiteral("GPU process %1 ended").arg(pid));
+    }
+}
+#endif
+
 void shutdown()
 {
     if (!g_running)
@@ -363,6 +405,10 @@ void shutdown()
         QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
         QThread::msleep(10);
     }
+#ifdef Q_OS_LINUX
+    if (g_browsers == 0)
+        killGpuProcess();
+#endif
     delete g_pump;
     g_pump = nullptr;
     CefShutdown();

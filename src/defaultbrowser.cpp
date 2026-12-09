@@ -117,6 +117,46 @@ QString desktopId()
     return id;
 }
 
+// Inside the Flatpak xdg-settings can't see the host's choice: read it from the
+// files the desktop writes (read-only access in the manifest). KDE keeps it in
+// kdeglobals ([General] BrowserApplication), the others in mimeapps.list.
+// "cid.desktop" is CID installed outside the Flatpak: still CID.
+bool flatpakIsDefault()
+{
+    const QString config = QDir::homePath() + QLatin1String("/.config/");
+    const auto isCid = [](QString id) {
+        id = id.trimmed();
+        if (id.startsWith(QLatin1Char('!'))) // "!command" instead of a desktop entry
+            return false;
+        if (!id.endsWith(QLatin1String(".desktop")))
+            id += QLatin1String(".desktop");
+        return id == desktopId() || id == QLatin1String("cid.desktop");
+    };
+    // First value of "key=" in [group] of an ini-like file, or empty.
+    const auto read = [](const QString &path, const QString &group, const QString &key) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+            return QString();
+        bool inGroup = false;
+        while (!file.atEnd()) {
+            const QString line = QString::fromUtf8(file.readLine()).trimmed();
+            if (line.startsWith(QLatin1Char('[')))
+                inGroup = line == QLatin1Char('[') + group + QLatin1Char(']');
+            else if (inGroup && line.startsWith(key + QLatin1Char('=')))
+                return line.mid(key.size() + 1).section(QLatin1Char(';'), 0, 0);
+        }
+        return QString();
+    };
+    for (const char *scheme : {"x-scheme-handler/https", "x-scheme-handler/http"}) {
+        const QString id = read(config + QLatin1String("mimeapps.list"), QStringLiteral("Default Applications"),
+                                QLatin1String(scheme));
+        if (!id.isEmpty())
+            return isCid(id);
+    }
+    return isCid(read(config + QLatin1String("kdeglobals"), QStringLiteral("General"),
+                      QStringLiteral("BrowserApplication")));
+}
+
 // xdg-settings get/set default-web-browser; false if missing or it fails.
 bool xdgSettings(const QStringList &args, QString *output = nullptr)
 {
@@ -306,6 +346,8 @@ bool isDefault()
                            QSettings::NativeFormat);
     return choice.value(QStringLiteral("ProgId")).toString() == kProgId;
 #else
+    if (isFlatpak())
+        return flatpakIsDefault();
     if (support() == Support::None)
         return false;
     QString current;

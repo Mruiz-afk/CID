@@ -1,16 +1,22 @@
 #include "adblock.h"
 #include "engine.h"
+#include "scriptlets.h"
 #include "settings.h"
 
 #include "include/internal/cef_types.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QThreadPool>
@@ -24,18 +30,26 @@
 
 namespace {
 
+constexpr qint64 kUpdateEverySecs = 4 * 24 * 3600;
+
 struct FilterList {
     const char *name;
     const char *url;
+    bool trusted = false; // uBlock's own: its "trusted-" scriptlets may run (as in uBlock)
+    qint64 maxAgeSecs = kUpdateEverySecs;
 };
 
 constexpr FilterList kLists[] = {
     {"easylist", "https://easylist.to/easylist/easylist.txt"},
     {"easyprivacy", "https://easylist.to/easylist/easyprivacy.txt"},
     {"easylistspanish", "https://easylist-downloads.adblockplus.org/easylistspanish.txt"},
-    {"ublock", "https://ublockorigin.github.io/uAssets/filters/filters.txt"},
-    {"ublock-privacy", "https://ublockorigin.github.io/uAssets/filters/privacy.txt"},
-    {"ublock-badware", "https://ublockorigin.github.io/uAssets/filters/badware.txt"},
+    {"ublock", "https://ublockorigin.github.io/uAssets/filters/filters.txt", true},
+    {"ublock-privacy", "https://ublockorigin.github.io/uAssets/filters/privacy.txt", true},
+    {"ublock-badware", "https://ublockorigin.github.io/uAssets/filters/badware.txt", true},
+    // Exceptions for what the lists would break, and the fixes of the moment (YouTube's
+    // ads, for one: they change every few weeks; uBlock has it expire in 8 hours).
+    {"ublock-unbreak", "https://ublockorigin.github.io/uAssets/filters/unbreak.txt", true},
+    {"ublock-quick-fixes", "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt", true, 8 * 3600},
     {"peterlowe", "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=1&mimetype=plaintext"},
     // Consent and cookie notice platforms: without their scripts the notice never shows.
     {"easylist-cookie", "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt"},
@@ -44,8 +58,8 @@ constexpr FilterList kLists[] = {
     {"hagezi-pro", "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt"},
 };
 
-constexpr qint64 kUpdateEverySecs = 4 * 24 * 3600;
 constexpr int kFirstUpdateDelayMs = 5000; // don't compete with startup
+constexpr int kUpdateCheckMs = 3600 * 1000; // which lists are old, while CID runs
 constexpr int kMaxRulesWaitMs = 5000; // requests never wait longer for the lists at start-up
 
 using Pattern = AdBlock::Pattern;
@@ -60,6 +74,58 @@ QString filtersDir()
 QString listPath(const FilterList &list)
 {
     return filtersDir() + QLatin1Char('/') + QLatin1String(list.name) + QStringLiteral(".txt");
+}
+
+// A list's "!#include file" (uBlock's lists are split into several), saved next to it.
+// Empty if the name isn't a plain file name.
+QString includePath(const FilterList &list, QByteArrayView file)
+{
+    if (file.isEmpty() || file.contains("..")
+        || !std::all_of(file.begin(), file.end(), [](char c) {
+               return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.'
+                   || c == '-' || c == '_';
+           }))
+        return {};
+    return filtersDir() + QLatin1Char('/') + QLatin1String(list.name) + QStringLiteral("--")
+        + QString::fromLatin1(file);
+}
+
+// uBlock's scriptlets (scriptlets.h), as Ghostery publishes them: their latest revision
+// (named by its SHA-256) is listed in the metadata.
+const char kScriptletsMetadata[] = "https://cdn.ghostery.com/adblocker/resources/ublock-resources-json/metadata.json";
+const char kScriptletsRevision[] = "https://cdn.ghostery.com/adblocker/resources/ublock-resources-json/%1/list.txt";
+constexpr qint64 kScriptletsMaxAgeSecs = 24 * 3600;
+
+QString scriptletsPath()
+{
+    return filtersDir() + QStringLiteral("/scriptlets.json");
+}
+
+std::vector<scriptlets::Scriptlet> readScriptletLibrary()
+{
+    std::vector<scriptlets::Scriptlet> library;
+    QFile file(scriptletsPath());
+    if (!file.open(QIODevice::ReadOnly))
+        return library;
+    const QJsonArray all = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("scriptlets")).toArray();
+    auto strings = [](const QJsonValue &v) {
+        std::vector<std::string> out;
+        for (const QJsonValue &s : v.toArray())
+            out.push_back(s.toString().toStdString());
+        return out;
+    };
+    for (const QJsonValue &v : all) {
+        const QJsonObject o = v.toObject();
+        scriptlets::Scriptlet s;
+        s.name = o.value(QStringLiteral("name")).toString().toStdString();
+        s.aliases = strings(o.value(QStringLiteral("aliases")));
+        s.body = o.value(QStringLiteral("body")).toString().toStdString();
+        s.dependencies = strings(o.value(QStringLiteral("dependencies")));
+        s.requiresTrust = o.value(QStringLiteral("requiresTrust")).toBool();
+        if (!s.name.empty() && !s.body.empty())
+            library.push_back(std::move(s));
+    }
+    return library;
 }
 
 size_t hashOf(QByteArrayView text)
@@ -470,20 +536,175 @@ void parseRule(QByteArrayView line, Rules &rules, CosmeticBuilder &cosmetic)
     rules.patterns.push_back(p);
 }
 
-void parseList(const QByteArray &data, Rules &rules, CosmeticBuilder &cosmetic)
+// A site of a scriptlet rule: "a.com", "name.*".
+bool isSite(QByteArrayView site)
 {
-    // uBlock's "!#if condition … !#endif" blocks hold rules for other browsers or
-    // capabilities: skipped whole, nested ones included.
-    int skipping = 0;
+    if (site.endsWith(".*"))
+        site.chop(2);
+    return !site.isEmpty() && std::all_of(site.begin(), site.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+    });
+}
+
+// "sites##+js(name, args…)" (run that scriptlet there) and "sites#@#+js(…)" (don't).
+// False if the line isn't one.
+bool parseScriptlet(QByteArrayView line, std::vector<scriptlets::Rule> &out, bool trusted)
+{
+    const qsizetype js = line.indexOf("#+js(");
+    if (js < 1 || line.front() == '!')
+        return false;
+    scriptlets::Rule rule;
+    rule.trusted = trusted;
+    qsizetype sitesEnd = js - 1;
+    if (line[js - 1] == '@' && js >= 2 && line[js - 2] == '#') {
+        rule.exception = true;
+        sitesEnd = js - 2;
+    } else if (line[js - 1] != '#') {
+        return false;
+    }
+    QByteArrayView inner = line.sliced(js + 5).trimmed();
+    if (!inner.endsWith(')'))
+        return true;
+    inner.chop(1);
+    rule.call = scriptlets::parseCall(std::string_view(inner.data(), size_t(inner.size())));
+    if (rule.call.empty() && !rule.exception)
+        return true;
+    bool hadSites = false;
+    forEachToken(line.first(sitesEnd), ',', [&](QByteArrayView d) {
+        d = d.trimmed();
+        const bool except = d.startsWith('~');
+        if (except)
+            d = d.sliced(1);
+        if (d.isEmpty())
+            return true;
+        hadSites = hadSites || !except;
+        const QByteArray site = d.toByteArray().toLower();
+        if (isSite(site)) // others (regular expressions…) are left out
+            (except ? rule.excludes : rule.includes).push_back(site.toStdString());
+        return true;
+    });
+    if (hadSites && rule.includes.empty())
+        return true; // none of its sites could be read: it must not apply to all of them
+    out.push_back(std::move(rule));
+    return true;
+}
+
+// uBlock's "!#if condition": the conditions as uBlock on Chromium (desktop) has them.
+class Condition
+{
+public:
+    static bool holds(QByteArrayView text)
+    {
+        Condition c(text);
+        return c.either();
+    }
+
+private:
+    explicit Condition(QByteArrayView text)
+        : m_text(text)
+    {
+    }
+    void skipSpaces()
+    {
+        while (m_at < m_text.size() && (m_text[m_at] == ' ' || m_text[m_at] == '\t'))
+            ++m_at;
+    }
+    bool next(QByteArrayView token)
+    {
+        skipSpaces();
+        if (!m_text.sliced(m_at).startsWith(token))
+            return false;
+        m_at += token.size();
+        return true;
+    }
+    bool either() // a || b
+    {
+        bool value = both();
+        while (next("||"))
+            value = both() || value;
+        return value;
+    }
+    bool both() // a && b
+    {
+        bool value = single();
+        while (next("&&"))
+            value = single() && value;
+        return value;
+    }
+    bool single() // !a, (a), a
+    {
+        if (next("!"))
+            return !single();
+        if (next("(")) {
+            const bool value = either();
+            next(")");
+            return value;
+        }
+        skipSpaces();
+        const qsizetype start = m_at;
+        while (m_at < m_text.size() && (isWordChar(m_text[m_at]) || m_text[m_at] == '_'))
+            ++m_at;
+        static const QByteArrayView yes[] = {"env_chromium", "ext_ublock", "cap_user_stylesheet"};
+        const QByteArrayView name = m_text.sliced(start, m_at - start);
+        return std::find(std::begin(yes), std::end(yes), name) != std::end(yes);
+    }
+
+    QByteArrayView m_text;
+    qsizetype m_at = 0;
+};
+
+// The lines of a list that apply here: those of "!#if" blocks whose condition doesn't
+// hold (or of their "!#else") are left out.
+template <typename Fn>
+void forEachActiveLine(const QByteArray &data, Fn &&fn)
+{
+    std::vector<std::pair<bool, bool>> blocks; // (the block around applies, its condition)
+    auto active = [&] { return blocks.empty() || (blocks.back().first && blocks.back().second); };
     forEachToken(data, '\n', [&](QByteArrayView line) {
         line = line.trimmed();
-        if (line.startsWith("!#if"))
-            ++skipping;
-        else if (line.startsWith("!#endif"))
-            skipping = qMax(skipping - 1, 0);
-        else if (!skipping)
-            parseRule(line, rules, cosmetic);
+        if (line.startsWith("!#if")) {
+            blocks.emplace_back(active(), Condition::holds(line.sliced(4)));
+        } else if (line.startsWith("!#else")) {
+            if (!blocks.empty())
+                blocks.back().second = !blocks.back().second;
+        } else if (line.startsWith("!#endif")) {
+            if (!blocks.empty())
+                blocks.pop_back();
+        } else if (active()) {
+            fn(line);
+        }
         return true;
+    });
+}
+
+// The files a list includes ("!#include file"), those that apply.
+QList<QByteArray> includesOf(const QByteArray &data)
+{
+    QList<QByteArray> files;
+    forEachActiveLine(data, [&](QByteArrayView line) {
+        if (line.startsWith("!#include "))
+            files << line.sliced(10).trimmed().toByteArray();
+    });
+    return files;
+}
+
+// What the lists are read into.
+struct Builder {
+    Rules &rules;
+    CosmeticBuilder &cosmetic;
+    std::vector<scriptlets::Rule> scriptlets;
+};
+
+void parseList(const QByteArray &data, const FilterList &list, Builder &b, bool included = false)
+{
+    forEachActiveLine(data, [&](QByteArrayView line) {
+        if (line.startsWith("!#include ")) {
+            QFile file(includePath(list, line.sliced(10).trimmed()));
+            if (!included && file.open(QIODevice::ReadOnly)) // one level, as in uBlock
+                parseList(file.readAll(), list, b, true);
+        } else if (!parseScriptlet(line, b.scriptlets, list.trusted)) {
+            parseRule(line, b.rules, b.cosmetic);
+        }
     });
 }
 
@@ -604,6 +825,9 @@ void AdBlock::start()
     loadCached();
     QTimer::singleShot(kMaxRulesWaitMs, this, &AdBlock::rulesLoaded);
     QTimer::singleShot(kFirstUpdateDelayMs, this, &AdBlock::updateLists);
+    auto *timer = new QTimer(this);
+    connect(timer, &QTimer::timeout, this, &AdBlock::updateLists);
+    timer->start(kUpdateCheckMs);
 }
 
 void AdBlock::setEnabled(bool enabled)
@@ -613,6 +837,16 @@ void AdBlock::setEnabled(bool enabled)
     m_enabled = enabled;
     appSettings().setValue(QStringLiteral("adblock/enabled"), enabled);
     emit enabledChanged(enabled);
+    ++m_scriptletsVersion;
+    emit scriptletsChanged();
+}
+
+std::pair<int, std::shared_ptr<const std::string>> AdBlock::scriptlets() const
+{
+    const int version = m_scriptletsVersion.load();
+    if (!m_enabled)
+        return {version, nullptr};
+    return {version, m_rules.load()->scriptlets};
 }
 
 bool AdBlock::isThirdParty(const QByteArray &host, const QByteArray &pageHost)
@@ -835,12 +1069,15 @@ void AdBlock::loadCached()
         Engine::trace("adblock rules loading");
         auto rules = std::make_shared<Rules>();
         CosmeticBuilder cosmetic;
+        Builder builder{*rules, cosmetic, {}};
         for (const FilterList &list : kLists) {
             QFile file(listPath(list));
             if (file.open(QIODevice::ReadOnly))
-                parseList(file.readAll(), *rules, cosmetic);
+                parseList(file.readAll(), list, builder);
         }
         cosmetic.finish(rules->cosmetic);
+        rules->scriptlets = std::make_shared<const std::string>(
+            scriptlets::pack(readScriptletLibrary(), builder.scriptlets));
         sortUnique(rules->block);
         sortUnique(rules->block3p);
         sortUnique(rules->allow);
@@ -853,40 +1090,120 @@ void AdBlock::loadCached()
             m_rules.store(rules);
             rulesLoaded();
             emit rulesChanged();
+            ++m_scriptletsVersion;
+            emit scriptletsChanged();
         }, Qt::QueuedConnection);
     });
 }
 
 void AdBlock::updateLists()
 {
+    if (m_updating)
+        return;
     QDir().mkpath(filtersDir());
     if (!m_network)
         m_network = new QNetworkAccessManager(this);
 
-    auto pending = std::make_shared<int>(0);
-    auto updated = std::make_shared<bool>(false);
+    // Downloads still under way, and whether any file changed: the lists are read again
+    // once all are done.
+    struct Round {
+        int pending = 0;
+        bool updated = false;
+    };
+    auto round = std::make_shared<Round>();
     const QDateTime now = QDateTime::currentDateTime();
+    auto finished = [this, round] {
+        if (--round->pending > 0)
+            return;
+        m_updating = false;
+        if (round->updated)
+            loadCached();
+    };
+    // Downloads 'url'; what passes 'valid' is saved at 'path' and given to 'saved'.
+    std::function<void(const QUrl &, const QString &, std::function<bool(const QByteArray &)>,
+                       std::function<void(const QByteArray &)>)>
+        fetch = [this, round, finished](const QUrl &url, const QString &path,
+                                        std::function<bool(const QByteArray &)> valid,
+                                        std::function<void(const QByteArray &)> saved) {
+            ++round->pending;
+            QNetworkRequest request(url);
+            request.setTransferTimeout(30000);
+            QNetworkReply *reply = m_network->get(request);
+            connect(reply, &QNetworkReply::finished, this, [reply, path, valid, saved, round, finished] {
+                reply->deleteLater();
+                const QByteArray data = reply->readAll();
+                if (reply->error() == QNetworkReply::NoError && valid(data)) {
+                    QSaveFile file(path);
+                    if (file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit()) {
+                        round->updated = true;
+                        if (saved)
+                            saved(data);
+                    }
+                }
+                finished();
+            });
+        };
+    // A valid list is large and starts with its header ("[Adblock Plus …]" or "!"); an
+    // included part may be small.
+    auto isList = [](qsizetype min) {
+        return [min](const QByteArray &data) {
+            return data.size() > min && (data.startsWith('[') || data.startsWith('!'));
+        };
+    };
+    // The files a list includes: those it has no copy of yet, or (refresh) all of them.
+    auto fetchIncludes = [fetch, isList](const FilterList &list, const QByteArray &data, bool refresh) {
+        const QUrl base(QString::fromLatin1(list.url));
+        for (const QByteArray &file : includesOf(data)) {
+            const QString path = includePath(list, file);
+            if (!path.isEmpty() && (refresh || !QFileInfo::exists(path)))
+                fetch(base.resolved(QUrl(QString::fromLatin1(file))), path, isList(16), nullptr);
+        }
+    };
+
+    ++round->pending; // until all are asked for
+    m_updating = true;
     for (const FilterList &list : kLists) {
         const QFileInfo info(listPath(list));
-        if (info.exists() && info.lastModified().secsTo(now) < kUpdateEverySecs)
+        if (info.exists() && info.lastModified().secsTo(now) < list.maxAgeSecs) {
+            QFile file(info.filePath());
+            if (file.open(QIODevice::ReadOnly))
+                fetchIncludes(list, file.readAll(), false);
             continue;
-        ++*pending;
-        QNetworkRequest request(QUrl(QString::fromLatin1(list.url)));
+        }
+        fetch(QUrl(QString::fromLatin1(list.url)), info.filePath(), isList(1024),
+              [fetchIncludes, list](const QByteArray &data) { fetchIncludes(list, data, true); });
+    }
+
+    // The scriptlets: the latest revision, unless it is the one there already (then it
+    // is only marked as checked). Its name is its SHA-256: what doesn't match is dropped.
+    const QFileInfo scriptlets(scriptletsPath());
+    if (!scriptlets.exists() || scriptlets.lastModified().secsTo(now) >= kScriptletsMaxAgeSecs) {
+        ++round->pending;
+        QNetworkRequest request(QUrl(QString::fromLatin1(kScriptletsMetadata)));
         request.setTransferTimeout(30000);
         QNetworkReply *reply = m_network->get(request);
-        const QString path = info.filePath();
-        connect(reply, &QNetworkReply::finished, this, [this, reply, path, pending, updated] {
+        connect(reply, &QNetworkReply::finished, this, [reply, fetch, finished] {
             reply->deleteLater();
-            const QByteArray data = reply->readAll();
-            // A valid list is large and starts with its header ("[Adblock Plus …]" or "!").
-            if (reply->error() == QNetworkReply::NoError && data.size() > 1024
-                && (data.startsWith('[') || data.startsWith('!'))) {
-                QSaveFile file(path);
-                if (file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit())
-                    *updated = true;
+            const QJsonArray revisions = QJsonDocument::fromJson(reply->readAll())
+                                             .object().value(QStringLiteral("revisions")).toArray();
+            const QString revision = revisions.isEmpty() ? QString() : revisions.last().toString();
+            static const QRegularExpression sha256(QStringLiteral("^[0-9a-f]{64}$"));
+            if (reply->error() == QNetworkReply::NoError && sha256.match(revision).hasMatch()) {
+                QFile current(scriptletsPath());
+                if (current.open(QIODevice::ReadWrite | QIODevice::ExistingOnly)
+                    && QCryptographicHash::hash(current.readAll(), QCryptographicHash::Sha256).toHex() == revision.toLatin1()) {
+                    current.setFileTime(QDateTime::currentDateTime(), QFileDevice::FileModificationTime);
+                } else {
+                    fetch(QUrl(QString::fromLatin1(kScriptletsRevision).arg(revision)), scriptletsPath(),
+                          [revision](const QByteArray &data) {
+                              return QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex() == revision.toLatin1()
+                                  && QJsonDocument::fromJson(data).object().value(QStringLiteral("scriptlets")).isArray();
+                          },
+                          nullptr);
+                }
             }
-            if (--*pending == 0 && *updated)
-                loadCached();
+            finished();
         });
     }
+    finished();
 }

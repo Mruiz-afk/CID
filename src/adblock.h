@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -18,6 +19,8 @@ class QNetworkAccessManager;
 //  - Rules with path or type (||domain/path, ||domain^$script): indexed by domain.
 //  - Generic rules (/fbevents.js): indexed by a keyword from the pattern; on each
 //    request only rules whose keywords appear in the URL are checked (like uBlock).
+//  - uBlock's scriptlets ("##+js(…)"): packed for renderers, which run them in the
+//    pages (see scriptlets.h), as Brave does.
 class AdBlock : public QObject
 {
     Q_OBJECT
@@ -51,6 +54,10 @@ public:
     bool whenRulesLoaded(std::function<void()> run);
 
     quint64 blockedCount() const { return m_blocked.load(std::memory_order_relaxed); }
+
+    // The scriptlets for renderers (scriptlets.h: pack()) and a number that changes with
+    // them (new lists, the blocker turned on or off). No pack while the blocker is off.
+    std::pair<int, std::shared_ptr<const std::string>> scriptlets() const;
 
     struct Pattern {
         QByteArray text;          // ABP pattern in lowercase: * anything, ^ separator, | end
@@ -90,11 +97,13 @@ public:
         Index byToken;  // generic patterns, by keyword
         std::vector<size_t> domains; // see Pattern::domainsAt
         Cosmetic cosmetic;
+        std::shared_ptr<const std::string> scriptlets; // packed, see scriptlets()
     };
 
 signals:
     void enabledChanged(bool enabled);
     void rulesChanged();
+    void scriptletsChanged(); // see scriptlets()
 
 private:
     AdBlock();
@@ -104,6 +113,8 @@ private:
 
     std::atomic<bool> m_enabled{true};
     bool m_started = false;
+    bool m_updating = false; // lists being downloaded
+    std::atomic<int> m_scriptletsVersion{0};
     std::atomic<quint64> m_blocked{0};
     std::atomic<std::shared_ptr<const Rules>> m_rules; // replaced whole when the lists change
     std::mutex m_waitingMutex;
