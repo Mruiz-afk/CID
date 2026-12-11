@@ -2,6 +2,7 @@
 #include "adblock.h"
 #include "renderer.h"
 #include "browserwindow.h"
+#include "downloads.h"
 #include "engine.h"
 #include "profile.h"
 #include "qtcef.h"
@@ -488,40 +489,43 @@ public:
         const QString dir = WebProfile::downloadPath();
         QDir().mkpath(dir);
         const QString name = uniqueDownloadName(dir, fromCef(suggestedName));
-        auto *download = new Download(qApp);
-        download->m_fileName = name;
-        download->m_directory = dir;
+        QString url = fromCef(item->GetOriginalUrl());
+        if (url.isEmpty())
+            url = fromCef(item->GetURL());
+        Download *download = Downloads::instance()->create(dir, name, QUrl(url), m_view ? m_view->profile() : nullptr);
         download->m_total = item->GetTotalBytes();
         activeDownloads().insert(item->GetId(), download);
-        WebProfile::addDownload(download);
         callback->Continue(toCef(QDir::toNativeSeparators(dir + QLatin1Char('/') + name)), false);
-        BrowserWindow::notify(QObject::tr("Descargando %1…").arg(name));
+        if (m_view) {
+            // A tab opened just for this download (a link from another program, a
+            // target=_blank link) never gets a page: as in Brave, it goes away. Its address
+            // must go too, or restoring the session would download the file again.
+            const QUrl shown = m_view->m_url;
+            const bool emptyTab = !m_view->m_canGoBack
+                                  && (shown.isEmpty() || shown == QUrl(QStringLiteral("about:blank"))
+                                      || shown == QUrl(url) || shown == urlFromCef(item->GetURL()));
+            if (emptyTab)
+                m_view->m_pending = QUrl();
+            if (BrowserWindow *window = m_view->browserWindow())
+                QTimer::singleShot(0, window, [window, view = QPointer<WebView>(m_view), emptyTab,
+                                               d = QPointer<Download>(download)] {
+                    window->downloadStarted(d, emptyTab ? view.data() : nullptr);
+                });
+        }
         return true;
     }
 
     void OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
-                           CefRefPtr<CefDownloadItemCallback>) override
+                           CefRefPtr<CefDownloadItemCallback> callback) override
     {
         QPointer<Download> download = activeDownloads().value(item->GetId());
-        if (!download)
+        if (!download) {
+            activeDownloads().remove(item->GetId());
             return;
-        download->m_received = item->GetReceivedBytes();
-        download->m_total = item->GetTotalBytes();
-        if (item->IsInProgress())
-            return;
-        if (item->IsComplete())
-            download->m_state = Download::Completed;
-        else if (item->IsCanceled())
-            download->m_state = Download::Cancelled;
-        else if (item->IsInterrupted())
-            download->m_state = Download::Interrupted;
-        else
-            return;
-        activeDownloads().remove(item->GetId());
-        BrowserWindow::notify(download->m_state == Download::Completed
-                                  ? QObject::tr("Descargado: %1").arg(QDir::toNativeSeparators(download->path()))
-                                  : QObject::tr("Descarga fallida o cancelada: %1").arg(download->m_fileName));
-        emit download->finished();
+        }
+        download->update(item, callback);
+        if (download && download->isFinished())
+            activeDownloads().remove(item->GetId());
     }
 
     // ---- Permissions ----
@@ -723,9 +727,12 @@ void WebView::createBrowser()
         return;
     // uBlock's scriptlets go with the browser (scriptletsInfo): at start-up it waits for
     // the lists, as requests do. Else its renderers would have none for its first pages.
+    // Only if the tab is still shown then: a restored session's tabs the user has clicked
+    // through meanwhile would otherwise all start at once in the background (showEvent
+    // starts them when they come back).
     const bool listsLoaded = AdBlock::instance()->whenRulesLoaded([view = QPointer<WebView>(this)] {
         QMetaObject::invokeMethod(qApp, [view] {
-            if (view)
+            if (view && view->isVisible())
                 view->createBrowser();
         }, Qt::QueuedConnection);
     });
@@ -783,6 +790,8 @@ void WebView::browserCreated(CefRefPtr<CefBrowser> browser)
         setZoomFactor(m_zoom);
     if (hasFocus())
         browser->GetHost()->SetFocus(true);
+    else if (QWidget *focus = QApplication::focusWidget(); focus && focus->window() == window())
+        blurPage(); // a new tab: the address bar has the focus, not the page being created
     syncVisibility(); // a popup may land in a background tab
     setUp();
 }
@@ -1008,6 +1017,15 @@ void WebView::load(const QUrl &url)
 
 void WebView::reload()
 {
+    // Its page has not arrived yet (the browser is on the blank page it starts with, or
+    // there is none): reloading means loading it, not the blank page again.
+    if (m_pending.isValid() && !m_pending.isEmpty()) {
+        if (m_browser && m_ready)
+            m_browser->GetMainFrame()->LoadURL(toCef(m_pending));
+        else if (!m_browser && isVisible())
+            createBrowser();
+        return;
+    }
     if (m_browser)
         m_browser->Reload();
 }
@@ -1094,7 +1112,10 @@ void WebView::setLifecycle(Lifecycle state)
 
 void WebView::checkBusy(std::function<void(bool)> done)
 {
-    if (m_devToolsOpen || m_capturing) {
+    // Still starting (its browser being created, on its blank page, or its page not in
+    // yet): none of that counts as loading, but freezing it now would leave the tab on
+    // the blank page for good, with the real page's navigation stuck behind it.
+    if (m_devToolsOpen || m_capturing || m_creating || (m_browser && !m_ready) || m_pending.isValid()) {
         done(true);
         return;
     }
@@ -1357,6 +1378,20 @@ void WebView::fitBrowser()
     X11Window::fit(windowOf(m_browser), size() * devicePixelRatioF());
 #endif
     m_browser->GetHost()->WasResized();
+}
+
+void WebView::blurPage()
+{
+    if (!m_browser)
+        return;
+    m_browser->GetHost()->SetFocus(false);
+#ifdef Q_OS_LINUX
+    // Chromium's X window keeps the X server's keyboard focus: what is typed would still go
+    // to the page (to the start page's search box, for one) while the address bar shows the
+    // cursor.
+    if (X11Window::available() && window()->isActiveWindow()) // never from another program
+        X11Window::focus(window()->winId());
+#endif
 }
 
 void WebView::focusInEvent(QFocusEvent *event)
